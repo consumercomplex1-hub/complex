@@ -415,6 +415,88 @@ async function handleSubtitles(request, env) {
   });
 }
 
+let openSubtitlesToken = null;
+let openSubtitlesTokenExpiresAt = 0;
+let openSubtitlesLoginPromise = null;
+
+async function getOpenSubtitlesToken(env) {
+  if (openSubtitlesToken && Date.now() < openSubtitlesTokenExpiresAt - 60_000) {
+    return openSubtitlesToken;
+  }
+  if (openSubtitlesLoginPromise) return openSubtitlesLoginPromise;
+  openSubtitlesLoginPromise = (async () => {
+    const response = await fetch("https://api.opensubtitles.com/api/v1/login", {
+      method: "POST",
+      headers: {
+        "Api-Key": env.OPENSUBTITLES_API_KEY,
+        "User-Agent": env.OPENSUBTITLES_USER_AGENT || "complex",
+        Accept: "application/json",
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        username: env.OPENSUBTITLES_USERNAME,
+        password: env.OPENSUBTITLES_PASSWORD,
+      }),
+    });
+    if (!response.ok) throw new Error(`OpenSubtitles login failed (${response.status})`);
+    const result = await response.json();
+    if (!result.token) throw new Error("OpenSubtitles login returned no token");
+    openSubtitlesToken = result.token;
+    openSubtitlesTokenExpiresAt = Date.now() + 23 * 60 * 60 * 1000;
+    return openSubtitlesToken;
+  })();
+  try {
+    return await openSubtitlesLoginPromise;
+  } finally {
+    openSubtitlesLoginPromise = null;
+  }
+}
+
+async function handleSubtitleDownload(request, env) {
+  const user = await getAuthenticatedUser(request, env);
+  if (!user?.id) return jsonResponse(request, { error: "Unauthorized" }, 401);
+
+  const subscription = await fetchSubscriptionByUserId(env, user.id);
+  const periodEnd = subscription?.current_period_end
+    ? Date.parse(subscription.current_period_end)
+    : 0;
+  if (subscription?.status !== "active" || !Number.isFinite(periodEnd) || periodEnd <= Date.now()) {
+    return jsonResponse(request, { error: "Active subscription required" }, 403);
+  }
+
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return jsonResponse(request, { error: "Invalid JSON" }, 400);
+  }
+  const fileId = body?.file_id;
+  if (!(typeof fileId === "string" || (typeof fileId === "number" && Number.isSafeInteger(fileId))) || String(fileId).length === 0) {
+    return jsonResponse(request, { error: "file_id is required" }, 400);
+  }
+  if (!env.OPENSUBTITLES_API_KEY || !env.OPENSUBTITLES_USERNAME || !env.OPENSUBTITLES_PASSWORD) {
+    return jsonResponse(request, { error: "OpenSubtitles is not configured" }, 503);
+  }
+
+  const token = await getOpenSubtitlesToken(env);
+  const response = await fetch("https://api.opensubtitles.com/api/v1/download", {
+    method: "POST",
+    headers: {
+      "Api-Key": env.OPENSUBTITLES_API_KEY,
+      "User-Agent": env.OPENSUBTITLES_USER_AGENT || "complex",
+      Authorization: `Bearer ${token}`,
+      Accept: "application/json",
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({ file_id: fileId }),
+  });
+  const text = await response.text();
+  return new Response(text, {
+    status: response.status,
+    headers: { "Content-Type": "application/json", ...corsHeaders(request) },
+  });
+}
+
 async function handleNowPaymentsWebhook(request, env) {
   if (request.method !== "POST") {
     return new Response("Method Not Allowed", { status: 405 });
@@ -534,6 +616,10 @@ export default {
         return await handleEntitlement(request, env);
       }
 
+      if (url.pathname === "/api/subtitles/download" && request.method === "POST") {
+        return await handleSubtitleDownload(request, env);
+      }
+
       if (url.pathname === "/api/catalog/trending" && request.method === "GET") {
         return await fetchCachedTmdb(request, env, ctx, "/trending/all/week", {
           page: url.searchParams.get("page") || "1",
@@ -578,3 +664,4 @@ export default {
     }
   },
 };
+
