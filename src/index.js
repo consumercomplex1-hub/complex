@@ -95,6 +95,40 @@ async function updateOrderStatus(env, orderId, patch) {
   }
 }
 
+async function activateSubscription(env, order) {
+  if (!order.user_id) {
+    return;
+  }
+
+  const now = new Date();
+  const periodEnd = new Date(now.getTime() + 30 * 24 * 60 * 60 * 1000);
+  const url = new URL(`${env.SUPABASE_URL}/rest/v1/subscriptions`);
+  url.searchParams.set("on_conflict", "user_id");
+
+  const res = await fetch(url.toString(), {
+    method: "POST",
+    headers: {
+      apikey: env.SUPABASE_SECRET_KEY,
+      Authorization: `Bearer ${env.SUPABASE_SECRET_KEY}`,
+      "Content-Type": "application/json",
+      Prefer: "resolution=merge-duplicates,return=minimal",
+    },
+    body: JSON.stringify({
+      user_id: order.user_id,
+      plan: "standard",
+      status: "active",
+      current_period_start: now.toISOString(),
+      current_period_end: periodEnd.toISOString(),
+      last_order_id: order.order_id,
+      updated_at: now.toISOString(),
+    }),
+  });
+
+  if (!res.ok) {
+    throw new Error(`Supabase subscription upsert failed (${res.status}): ${await res.text()}`);
+  }
+}
+
 async function handleNowPaymentsWebhook(request, env) {
   if (request.method !== "POST") {
     return new Response("Method Not Allowed", { status: 405 });
@@ -183,7 +217,9 @@ async function handleNowPaymentsWebhook(request, env) {
     updated_at: new Date().toISOString(),
   });
 
-  // TODO: Grant user access/entitlement in Supabase when nextStatus === "paid"
+  if (nextStatus === "paid") {
+    await activateSubscription(env, order);
+  }
 
   return new Response(JSON.stringify({ ok: true, order_id: orderId, status: nextStatus }), {
     status: 200,
